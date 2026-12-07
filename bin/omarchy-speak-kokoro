@@ -27,6 +27,15 @@ import sys
 import threading
 from pathlib import Path
 
+# onnxruntime's official wheels ship Microsoft telemetry ON by default, on Linux
+# too: a 1DS uploader to mobile.events.data.microsoft.com, a persistent device
+# id in ~/.cache/Microsoft/DeveloperTools/.onnxruntime, and an event queue
+# beside it (onnxruntime/Privacy.md in the wheel). Found 2026-12-06 when the
+# Claude Code sandbox refused the connection during a test. This must be set
+# before onnxruntime initialises, which is why it sits above every import of
+# kokoro_onnx. Forced, not setdefault: nothing here should be able to turn it on.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
 DATA = Path(os.environ.get(
     "OMARCHY_SPEAK_KOKORO_DIR", "~/.local/share/omarchy-speak/models"
 )).expanduser()
