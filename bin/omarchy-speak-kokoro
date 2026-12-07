@@ -27,6 +27,15 @@ import sys
 import threading
 from pathlib import Path
 
+# onnxruntime's official wheels ship Microsoft telemetry ON by default, on Linux
+# too: a 1DS uploader to mobile.events.data.microsoft.com, a persistent device
+# id in ~/.cache/Microsoft/DeveloperTools/.onnxruntime, and an event queue
+# beside it (onnxruntime/Privacy.md in the wheel). Found 2026-12-06 when the
+# Claude Code sandbox refused the connection during a test. This must be set
+# before onnxruntime initialises, which is why it sits above every import of
+# kokoro_onnx. Forced, not setdefault: nothing here should be able to turn it on.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
 DATA = Path(os.environ.get(
     "OMARCHY_SPEAK_KOKORO_DIR", "~/.local/share/omarchy-speak/models"
 )).expanduser()
@@ -146,6 +155,36 @@ def chunk_text(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
+# The character limit above is a proxy, and the proxy fails on exactly the text
+# that matters least to hear and most to survive: digits, addresses, commands.
+# Measured 2026-12-06: 341 characters of claim figures came to 587 phonemes,
+# and a run of digits with no punctuation phonemizes at about 3 per character.
+# kokoro_onnx splits a chunk into batches only at . , ! ? ; -- so a
+# punctuation-free run over the window reaches the model whole and dies.
+#
+# So measure the real thing. Phonemize each chunk, split it the way kokoro_onnx
+# will, and halve it at a word boundary until every batch fits. Plain English
+# passes on the first check; the cost is one extra phonemize per chunk.
+#
+# _split_phonemes is kokoro_onnx's own batching, used here so the check is the
+# same rule the model will apply rather than an imitation of it. Strictly
+# under the window: a batch of exactly 510 tokens also indexes past the end.
+def fit_window(kokoro, chunks: list[str], lang: str) -> list[str]:
+    from kokoro_onnx.config import MAX_PHONEME_LENGTH
+
+    def fit(chunk: str) -> list[str]:
+        phonemes = kokoro.tokenizer.phonemize(chunk, lang)
+        if max(map(len, kokoro._split_phonemes(phonemes)), default=0) < MAX_PHONEME_LENGTH:
+            return [chunk]
+        words = chunk.split()
+        if len(words) < 2:
+            return [chunk]  # one unbreakable token; create() raises, the caller hears why
+        mid = len(words) // 2
+        return fit(" ".join(words[:mid])) + fit(" ".join(words[mid:]))
+
+    return [piece for chunk in chunks for piece in fit(chunk)]
+
+
 def to_pcm16(samples) -> bytes:
     import numpy as np
 
@@ -176,25 +215,30 @@ async def _stream(kokoro, req: dict, write, lock=None) -> None:
     chunk's synthesis rather than for the whole utterance. That costs a little
     time-to-first-audio -- the first chunk must finish generating rather than
     its first batch -- which is what chunk_chars already tunes.
+
+    Synthesis is create(), not create_stream(). The chunk is buffered whole
+    either way, so streaming inside it bought nothing -- and create_stream runs
+    its batches in a background task whose exception nobody retrieves. When one
+    raised, the `async for` waited forever for an end that never came, holding
+    the lock, and every later request queued behind it in silence until a
+    restart (2026-12-06: six times in one evening). create() raises in this
+    thread, the finally releases the lock, and the caller gets the error.
     """
-    for chunk in chunk_text(req["text"], req.get("chunk_chars") or MAX_CHUNK_CHARS):
-        batches = []
+    chunks = chunk_text(req["text"], req.get("chunk_chars") or MAX_CHUNK_CHARS)
+    for chunk in fit_window(kokoro, chunks, req["lang"]):
         if lock is not None:
             lock.acquire()
         try:
-            stream = kokoro.create_stream(
+            samples, _rate = kokoro.create(
                 chunk, voice=req["voice"], speed=req["speed"], lang=req["lang"]
             )
-            async for samples, _rate in stream:
-                batches.append(to_pcm16(samples))
         finally:
             if lock is not None:
                 lock.release()
 
         # Outside the lock: a client that has stopped reading now blocks only
         # itself, and every other caller is served while it sits there.
-        for pcm in batches:
-            write(pcm)
+        write(to_pcm16(samples))
 
 
 def synth_to_file(kokoro, req: dict) -> None:
@@ -203,7 +247,8 @@ def synth_to_file(kokoro, req: dict) -> None:
     import numpy as np
 
     parts, rate = [], 24000
-    for chunk in chunk_text(req["text"], req.get("chunk_chars") or MAX_CHUNK_CHARS):
+    chunks = chunk_text(req["text"], req.get("chunk_chars") or MAX_CHUNK_CHARS)
+    for chunk in fit_window(kokoro, chunks, req["lang"]):
         samples, rate = kokoro.create(
             chunk, voice=req["voice"], speed=req["speed"], lang=req["lang"]
         )
