@@ -575,6 +575,34 @@ noise. So a fast machine should leave it at 350 and take the fewer seams, and a
 slow one should drop it. The picker's `[` and `]` adjust it, and `l` plays a long
 passage so you can hear the difference rather than guess at it.
 
+`fallback` sits inside an engine block and names another engine to use when
+this one cannot run. It applies in two cases, and only these:
+
+- the engine's binaries are missing: the request goes to the fallback, and the
+  journal says so;
+- the engine exits with status **75** (`EX_TEMPFAIL` in sysexits.h), which an
+  engine uses to say "I could not run, and I wrote no audio" (its model would not
+  load, its GPU is gone, its worker never answered). The clip is replayed on the
+  fallback, in the same place in the queue; a save is rendered by the fallback.
+
+Any other failure is reported and **not** replayed: an engine that fails halfway
+has already spoken part of the text, and a replay would say it twice. The
+fallback runs with its own configured voice, because voice names belong to one
+engine; speed carries over. A fallback's own `fallback` is never followed, so two
+engines naming each other cannot loop. Kokoro never exits 75, so this is for an
+engine in front of it:
+
+```json
+"engines": {
+  "myengine": {
+    "mode": "stream", "voice": "...", "fallback": "kokoro",
+    "speak": ["my-engine", "--voice", "{voice}", "--output-raw"],
+    "save":  ["my-engine", "--voice", "{voice}", "--output-file", "{out}"],
+    "play":  ["aplay", "-q", "-r", "24000", "-f", "S16_LE", "-t", "raw", "-"]
+  }
+}
+```
+
 `voices` is a top-level map of profile to voice; see
 [A voice per source](#a-voice-per-source).
 

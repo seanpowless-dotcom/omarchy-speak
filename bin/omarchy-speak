@@ -147,6 +147,34 @@ STALL_CHARS_PER_SECOND = 4.0
 DEFAULT_STARTUP_GRACE = 30.0
 
 
+# An engine that exits with this status (EX_TEMPFAIL, sysexits.h) is saying "I
+# could not run, and I wrote no audio": its model would not load, its GPU is
+# gone, its worker never answered. Only then does the daemon replay the clip
+# with the engine's "fallback" engine. Any other failure is reported, never
+# replayed, because an engine that fails halfway has already spoken part of
+# the text and a replay would say it twice.
+ENGINE_UNAVAILABLE = 75
+
+
+def with_fallback(cfg: dict, engine: str, spec: dict) -> dict:
+    """The spec, carrying its fallback engine's name and spec if it names one.
+
+    The fallback runs with its OWN configured voice: voice names belong to one
+    engine ("ryan" means nothing to kokoro), so a per-utterance voice does not
+    carry across. Speed does. A fallback is never followed further, so two
+    engines naming each other cannot loop.
+    """
+    name = spec.get("fallback")
+    fb = cfg["engines"].get(name) if name and name != engine else None
+    if fb is None:
+        return spec
+    fb = dict(fb)
+    fb.pop("fallback", None)
+    if "speed" in spec and "speed" in fb:
+        fb["speed"] = spec["speed"]
+    return {**spec, "_fallback": (name, fb)}
+
+
 def stall_budget(text: str, spec: dict) -> float:
     """How long this clip may sound before it is presumed stuck.
 
@@ -535,9 +563,35 @@ class Player:
                 self._stalled(gen, overran, budget, tails)
                 return
 
+        # The player ends when the engine closes its output. An engine that said
+        # ENGINE_UNAVAILABLE wrote nothing, so the clip has not been heard yet:
+        # replay it on the fallback engine, in the same queue position.
+        with self._lock:
+            engine_proc = self._procs[0] if gen == self._gen and len(self._procs) > 1 else None
+        if engine_proc is not None:
+            try:
+                engine_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         with self._lock:
             if gen != self._gen:
                 return  # stopped, skipped, or replaced — no longer ours to advance
+            clip = self._queue[self._index] if 0 <= self._index < len(self._queue) else None
+            fb = clip.spec.get("_fallback") if clip else None
+            if engine_proc is not None and engine_proc.returncode == ENGINE_UNAVAILABLE and fb:
+                detail = describe_tails(tails)
+                log(f"{clip.engine} unavailable, replaying on {fb[0]}"
+                    + (f": {detail}" if detail else ""))
+                self._queue[self._index] = Clip(clip.text, fb[0], fb[1])
+                replay = self._index
+            else:
+                replay = None
+        if replay is not None:
+            self._play(replay)
+            return
+        with self._lock:
+            if gen != self._gen:
+                return
             # A player that died on its own says why, now that stderr is kept.
             if play.returncode not in (0, None):
                 detail = describe_tails(tails)
@@ -877,10 +931,14 @@ class Handler(BaseHTTPRequestHandler):
         if spec is None:
             raise RuntimeError(f"unknown engine {engine!r}")
         missing = self._missing_binaries(spec)
-        if missing:
+        fb = with_fallback(cfg, engine, spec).get("_fallback")
+        if missing and fb and not self._missing_binaries(fb[1]):
+            log(f"{engine}: missing binaries: {', '.join(missing)}; using {fb[0]}")
+            engine, spec = fb
+        elif missing:
             raise RuntimeError(f"{engine}: missing binaries: {', '.join(missing)}")
 
-        spec = self._with_overrides(cfg, spec, body)
+        spec = with_fallback(cfg, engine, self._with_overrides(cfg, spec, body))
         return text, engine, spec, used
 
     @staticmethod
@@ -999,6 +1057,21 @@ class Handler(BaseHTTPRequestHandler):
                 f"save timed out after {budget:.0f}s. Raise startup_grace for this "
                 f"engine if it is merely slow to load its model."
             ) from None
+        fb = spec.get("_fallback")
+        if result.returncode == ENGINE_UNAVAILABLE and fb and "save" in fb[1]:
+            log(f"{engine} unavailable, saving with {fb[0]}: "
+                + result.stderr.decode("utf-8", "replace")[:200].strip())
+            out.unlink(missing_ok=True)
+            engine, spec = fb
+            try:
+                result = subprocess.run(
+                    render(spec["save"], out=str(out), **spec),
+                    input=text.encode(), capture_output=True,
+                    timeout=stall_budget(text, spec),
+                )
+            except subprocess.TimeoutExpired:
+                out.unlink(missing_ok=True)
+                raise RuntimeError(f"save timed out on the fallback {engine}") from None
         if result.returncode != 0 or not out.exists():
             err = result.stderr.decode("utf-8", "replace")[:400]
             raise RuntimeError(f"save failed: {err or 'no output produced'}")
