@@ -211,7 +211,7 @@ queueing).
     omarchy-speak-ui          # or SUPER+SHIFT+R
 
 ```
- omarchy-speak                          default af_sarah @ 1.00
+ omarchy-speak  kokoro*  myengine         default kokoro: af_sarah @ 1.00
  all  American  British  Spanish  French  Hindi  Italian  Japanese
  af_alloy          af_sarah
  af_aoede          American female
@@ -221,25 +221,34 @@ queueing).
 *af_sarah          first sound  560 ms
  am_adam
  level ──────────────────────────────────────────
- enter/l audition   [ ] chunk   w save   r reset   q quit
+ enter/l audition   e engine   [ ] chunk   w save   r reset   q quit
 ```
+
+Engines run along the title row; `*` marks the default. An engine is listed if
+it can name its voices: kokoro always, any other engine when its block has a
+`list_voices` command printing one voice per line as
+`name<TAB>language<TAB>description`. Auditions run through the engine's own
+`speak` and `play` commands, and the speed and chunk rows appear only for an
+engine whose commands take `{speed}` or `{chunk_chars}`.
 
 | | |
 |---|---|
 | `↑` `↓` `j` `k` `PgUp` `PgDn` · wheel · click | move |
+| `e` · click a name on the title row | switch engine |
 | `←` `→` `Tab` | filter by language |
 | `Enter` / `Space` | audition a sentence |
 | `l` | audition a long passage — the only way to hear chunk size |
 | `+` `-` | speed |
 | `[` `]` | chunk size |
-| `w` | save voice, speed and chunk as the default |
+| `w` | save the voice (and speed and chunk, where the engine takes them), and make its engine the default |
 | `r` | reset (see below) |
 | `R` | reload the voice list |
 
-There are no written voice descriptions. Kokoro ships none, so they would be 54
-strings to write and maintain, and a sentence about a voice is worse than the
-button that plays it. What is shown is what the name already encodes: first
-letter language, second gender.
+There are no written descriptions for kokoro's voices. Kokoro ships none, so they
+would be 54 strings to write and maintain, and a sentence about a voice is worse
+than the button that plays it. What is shown is what the name already encodes:
+first letter language, second gender. An engine whose `list_voices` gives
+descriptions has them shown.
 
 **The level meter reads the output sink**, not the synthesiser. A meter fed from
 the engine bounces happily while a Bluetooth speaker that is connected but
