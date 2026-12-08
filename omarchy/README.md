@@ -21,6 +21,9 @@ on save:
     󰖀 af_sarah 3    idle, three clips queued
     󰖀 am_michael    speaking — whoever is actually talking
 
+It follows `default_engine`, so switching engines in the voice picker switches
+what it shows; the tooltip names the engine.
+
 Idle it shows the configured voice; while speaking it shows the voice actually
 sounding. Those are the same today, and routinely different once utterances can
 choose a voice per source.

@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""omarchy-speak-ui — a small curses console for choosing a voice.
+"""omarchy-speak-ui — a small curses console for choosing an engine and a voice.
 
-Arrows and the mouse both work. Language across the top, voices down the left,
-the selected voice and speed on the right, and a level meter along the bottom.
+Arrows and the mouse both work. Engines along the title row, language below it,
+voices down the left, the selected voice and its settings on the right, and a
+level meter along the bottom. Saving a voice makes its engine the default.
+
+An engine appears here if it can list its voices: kokoro always (its own
+`--list-voices`), any other engine when its block names a "list_voices" command
+that prints one voice per line as `name<TAB>language<TAB>description`.
 
 The meter reads the OUTPUT SINK, not the synthesiser. That distinction is the
 whole reason it exists: a meter fed from the engine bounces happily while a
@@ -79,6 +84,16 @@ def long_sample() -> str:
             return flat[:2500]
     return LONG_FALLBACK.strip()
 
+# Kokoro's commands when the config does not spell them out: the daemon fills
+# the same defaults in, so the picker must too, or a config that never mentions
+# kokoro would show no engine at all.
+KOKORO_DEFAULT = {
+    "voice": "af_sarah", "speed": 1.0, "chunk_chars": 350,
+    "speak": ["omarchy-speak-kokoro", "--voice", "{voice}", "--speed", "{speed}",
+              "--chunk-chars", "{chunk_chars}", "--output-raw"],
+}
+APLAY = ["aplay", "-q", "-r", "24000", "-f", "S16_LE", "-t", "raw", "-"]
+
 # Kokoro encodes language and gender in the voice name: first letter language,
 # second gender. Nothing else about a voice is knowable without hearing it,
 # which is why this has a test key and no written descriptions.
@@ -100,23 +115,79 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 10):
         return json.load(r)
 
 
-def load_voices(refresh: bool = False) -> list[str]:
-    """Voice names, cached because listing them loads the model.
+def render(template: list[str], **fields) -> list[str]:
+    """The daemon's render(): substitute {placeholders}, expand a leading ~."""
+    parts = []
+    for part in template:
+        value = part.format(**fields)
+        if value.startswith("~"):
+            value = str(Path(value).expanduser())
+        parts.append(value)
+    return parts
 
-    The list is a property of the model file, so it only changes when that does.
+
+def is_kokoro(spec: dict) -> bool:
+    cmd = spec.get("speak") or []
+    return bool(cmd) and "omarchy-speak-kokoro" in str(cmd[0])
+
+
+def takes(spec: dict, key: str) -> bool:
+    """Whether this engine's commands use a setting, so it is worth showing.
+
+    Kokoro always does: an old template missing the flag is repaired on save.
     """
-    if not refresh and VOICE_CACHE.is_file():
-        names = [x.strip() for x in VOICE_CACHE.read_text().splitlines() if x.strip()]
-        if names:
-            return names
-    out = subprocess.run(["omarchy-speak-kokoro", "--list-voices"],
-                         capture_output=True, text=True, timeout=180)
-    names = [l.strip() for l in out.stdout.splitlines()
-             if l.strip() and "_" in l and " " not in l.strip()]
-    if names:
-        CACHE.mkdir(parents=True, exist_ok=True)
-        VOICE_CACHE.write_text("\n".join(names) + "\n")
-    return names
+    if is_kokoro(spec) and key in TEMPLATE_FLAGS:
+        return True
+    return any("{" + key + "}" in str(arg)
+               for name in ("speak", "save") for arg in (spec.get(name) or []))
+
+
+def pickable_engines(cfg: dict) -> list[tuple[str, dict]]:
+    """Engines that can list their voices, the default first, then config order."""
+    engines = dict(cfg.get("engines", {}))
+    engines["kokoro"] = {**KOKORO_DEFAULT, **engines.get("kokoro", {})}
+    found = [(name, spec) for name, spec in engines.items()
+             if isinstance(spec, dict) and (is_kokoro(spec) or spec.get("list_voices"))]
+    default = cfg.get("default_engine", "kokoro")
+    found.sort(key=lambda e: e[0] != default)
+    return found
+
+
+def load_voices(engine: str, spec: dict, refresh: bool = False) -> list[tuple[str, str, str]]:
+    """(name, language, description) per voice, cached because listing them may
+    load a model. The list is a property of the model file, so it only changes
+    when that does; `R` re-reads it.
+    """
+    cache = VOICE_CACHE if engine == "kokoro" else CACHE / f"voices-{engine}.txt"
+    lines: list[str] = []
+    if not refresh and cache.is_file():
+        lines = [x for x in cache.read_text().splitlines() if x.strip()]
+    if not lines:
+        if is_kokoro(spec):
+            cmd = [str(spec["speak"][0]), "--list-voices"]
+        else:
+            cmd = render(spec["list_voices"], **spec)
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if is_kokoro(spec):
+            lines = [l.strip() for l in out.stdout.splitlines()
+                     if l.strip() and "_" in l and " " not in l.strip()]
+        else:
+            lines = [l.rstrip("\n") for l in out.stdout.splitlines() if l.strip()]
+        if lines:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            cache.write_text("\n".join(lines) + "\n")
+    voices = []
+    for line in lines:
+        if is_kokoro(spec):
+            name = line.strip()
+            voices.append((name, LANGS.get(name[0], "?") if "_" in name else "", describe(name)))
+        else:
+            name, lang, desc = (line.split("\t") + ["", ""])[:3]
+            voices.append((name.strip(), lang.strip(), desc.strip()))
+    return [v for v in voices if v[0]]
 
 
 def describe(voice: str) -> str:
@@ -180,18 +251,20 @@ def ensure_template_uses(engine: dict, key: str) -> bool:
     return changed
 
 
-def write_engine_setting(key: str, value) -> tuple[bool, bool]:
-    """Persist one kokoro setting, leaving the rest of the file alone.
-
-    Returns (written, template_repaired).
+def write_engine_settings(name: str, settings: dict) -> bool:
+    """Persist an engine's settings and make it the default engine, leaving the
+    rest of the file alone. Returns whether a kokoro template was repaired.
     """
     cfg = read_config()
-    engine = cfg.setdefault("engines", {}).setdefault("kokoro", {})
-    engine[key] = value
-    repaired = ensure_template_uses(engine, key)
+    engine = cfg.setdefault("engines", {}).setdefault(name, {})
+    repaired = False
+    for key, value in settings.items():
+        engine[key] = value
+        repaired = ensure_template_uses(engine, key) or repaired
+    cfg["default_engine"] = name
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.write_text(json.dumps(cfg, indent=2) + "\n")
-    return True, repaired
+    return repaired
 
 
 # ── level meter ─────────────────────────────────────────────────────────────
@@ -285,19 +358,27 @@ class Auditioner:
                 p.kill()
         self.procs = []
 
-    def play(self, voice: str, speed: float, chunk: int, text: str = SAMPLE) -> None:
+    def play(self, spec: dict, voice: str, speed: float, chunk: int,
+             text: str = SAMPLE) -> None:
         self.stop()
         self.error = ""
         self.started = time.monotonic()
         self.first_sound = None
         try:
+            if is_kokoro(spec):
+                # Flags named outright, so an old template missing them still
+                # auditions what the sliders say.
+                tts_cmd = [str(spec["speak"][0]), "--voice", voice, "--speed",
+                           f"{speed:.2f}", "--chunk-chars", str(chunk), "--output-raw"]
+            else:
+                tts_cmd = render(spec["speak"], **{**spec, "voice": voice,
+                                                   "speed": f"{speed:.2f}",
+                                                   "chunk_chars": chunk})
+            play_cmd = render(spec.get("play") or APLAY, **spec)
             tts = subprocess.Popen(
-                ["omarchy-speak-kokoro", "--voice", voice, "--speed", f"{speed:.2f}",
-                 "--chunk-chars", str(chunk), "--output-raw"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            play = subprocess.Popen(
-                ["aplay", "-q", "-r", "24000", "-f", "S16_LE", "-t", "raw", "-"],
-                stdin=tts.stdout, stderr=subprocess.DEVNULL)
+                tts_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+            play = subprocess.Popen(play_cmd, stdin=tts.stdout, stderr=subprocess.DEVNULL)
             tts.stdout.close()
 
             def feed() -> None:
@@ -309,37 +390,70 @@ class Auditioner:
 
             threading.Thread(target=feed, daemon=True).start()
             self.procs = [tts, play]
-        except OSError as exc:
-            self.error = str(exc)
+        except (OSError, KeyError, IndexError) as exc:
+            self.error = f"cannot audition: {exc}"
 
 
 # ── ui ──────────────────────────────────────────────────────────────────────
 class App:
-    def __init__(self, stdscr, voices: list[str]) -> None:
+    def __init__(self, stdscr, engines: list[tuple[str, dict]]) -> None:
         self.scr = stdscr
-        self.all_voices = voices
-        self.langs = ["all"] + sorted({v[0] for v in voices if "_" in v})
-        self.lang_i = 0
-        self.voice_i = 0
-        self.top = 0
-        cfg = read_config().get("engines", {}).get("kokoro", {})
-        self.current = cfg.get("voice", "af_sarah")
-        self.speed = float(cfg.get("speed", 1.0))
-        self.chunk = int(cfg.get("chunk_chars", 350))
+        self.engines = engines
+        self.default_engine = engines[0][0]
+        self.voices: dict[str, list[tuple[str, str, str]]] = {}
+        self.eng_i = 0
+        self.select_engine(0)
         try:
             self.scroll_lines = max(1, int(
                 read_config().get("ui", {}).get("scroll_lines", DEFAULT_SCROLL_LINES)))
         except (TypeError, ValueError):
             self.scroll_lines = DEFAULT_SCROLL_LINES
-        self.saved = f"{self.current} @ {self.speed:.2f}"
         self.long_text = long_sample()
         self.has_reset = ctl_supports("reset")
-        self.status = ("enter/l audition   [ ] chunk   w save   r reset   q quit" if self.has_reset
-                       else "enter/l audition   [ ] chunk   w save   q quit")
+        self.status = ("enter/l audition   e engine   [ ] chunk   w save   r reset   q quit"
+                       if self.has_reset
+                       else "enter/l audition   e engine   [ ] chunk   w save   q quit")
         self.meter = Meter()
         self.audition = Auditioner()
-        if self.current in self.visible():
-            self.voice_i = self.visible().index(self.current)
+
+    @property
+    def engine(self) -> str:
+        return self.engines[self.eng_i][0]
+
+    @property
+    def spec(self) -> dict:
+        return self.engines[self.eng_i][1]
+
+    def select_engine(self, i: int, refresh: bool = False) -> None:
+        """Show engine i: its voices, its configured voice and settings."""
+        self.eng_i = i % len(self.engines)
+        name, spec = self.engines[self.eng_i]
+        if refresh or name not in self.voices:
+            self.voices[name] = load_voices(name, spec, refresh)
+        self.all_voices = self.voices[name]
+        self.langs = ["all"] + sorted({v[1] for v in self.all_voices if v[1]})
+        self.lang_i = self.voice_i = self.top = 0
+        self.current = spec.get("voice", "")
+        self.speed = float(spec.get("speed", 1.0))
+        self.chunk = int(spec.get("chunk_chars", 350))
+        names = [v[0] for v in self.visible()]
+        if self.current in names:
+            self.voice_i = names.index(self.current)
+
+    @property
+    def saved(self) -> str:
+        spec = dict(self.engines[0][1])
+        for name, s in self.engines:
+            if name == self.default_engine:
+                spec = s
+        text = f"{self.default_engine}: {spec.get('voice', '?')}"
+        if takes(spec, "speed"):
+            text += f" @ {float(spec.get('speed', 1.0)):.2f}"
+        return text
+
+    def play(self, text: str = SAMPLE) -> None:
+        if self.selected():
+            self.audition.play(self.spec, self.selected(), self.speed, self.chunk, text)
 
     def log(self, message: str) -> None:
         """Append to OMARCHY_SPEAK_UI_LOG, if set. Off unless asked for.
@@ -356,15 +470,28 @@ class App:
         except OSError:
             pass
 
-    def visible(self) -> list[str]:
+    def visible(self) -> list[tuple[str, str, str]]:
         lang = self.langs[self.lang_i]
         if lang == "all":
             return self.all_voices
-        return [v for v in self.all_voices if v.startswith(lang)]
+        return [v for v in self.all_voices if v[1] == lang]
 
     def selected(self) -> str:
         vis = self.visible()
-        return vis[self.voice_i] if vis else ""
+        return vis[self.voice_i][0] if vis else ""
+
+    def selected_info(self) -> tuple[str, str, str]:
+        vis = self.visible()
+        return vis[self.voice_i] if vis else ("", "", "")
+
+    def engine_tabs(self) -> list[tuple[int, int, int]]:
+        """(x, width, engine index) of each engine tab on the title row."""
+        tabs, x = [], 15
+        for i, (name, _) in enumerate(self.engines):
+            cell = f" {name}{'*' if name == self.default_engine else ''} "
+            tabs.append((x, len(cell), i))
+            x += len(cell) + 1
+        return tabs
 
     # -- drawing ---------------------------------------------------------
     def draw(self) -> None:
@@ -377,13 +504,22 @@ class App:
             return
 
         scr.addstr(0, 1, "omarchy-speak", curses.A_BOLD)
-        scr.addstr(0, max(16, w - len(self.saved) - 8), f"default {self.saved}"[: w - 2],
-                   curses.A_DIM)
+        end = 15
+        for x, width, i in self.engine_tabs():
+            name = self.engines[i][0]
+            cell = f" {name}{'*' if name == self.default_engine else ''} "
+            if x + width >= w - 1:
+                break
+            scr.addstr(0, x, cell, curses.A_REVERSE if i == self.eng_i else curses.A_NORMAL)
+            end = x + width
+        default = f"default {self.saved}"
+        if end + len(default) + 3 < w:
+            scr.addstr(0, w - len(default) - 2, default, curses.A_DIM)
 
         # language row
         x = 1
         for i, lang in enumerate(self.langs):
-            label = "all" if lang == "all" else LANGS.get(lang, lang)
+            label = lang
             cell = f" {label} "
             if x + len(cell) >= w - 1:
                 break
@@ -405,19 +541,22 @@ class App:
             idx = self.top + row
             if idx >= len(vis):
                 break
-            name = vis[idx]
+            name = vis[idx][0]
             mark = "*" if name == self.current else " "
             attr = curses.A_REVERSE if idx == self.voice_i else curses.A_NORMAL
             scr.addstr(3 + row, 1, f"{mark}{name}".ljust(split - 2)[: split - 2], attr)
 
         # detail pane
-        sel = self.selected()
+        sel, lang, desc = self.selected_info()
         if sel:
             dx = split + 1
             scr.addstr(3, dx, sel[: w - dx - 1], curses.A_BOLD)
-            scr.addstr(4, dx, describe(sel)[: w - dx - 1], curses.A_DIM)
-            scr.addstr(6, dx, f"speed  {self.speed:4.2f}   - / +"[: w - dx - 1])
-            scr.addstr(7, dx, f"chunk  {self.chunk:4d}   [ / ]"[: w - dx - 1])
+            about = desc if desc.lower().startswith(lang.lower()) else f"{lang}. {desc}".strip(". ")
+            scr.addstr(4, dx, about[: w - dx - 1], curses.A_DIM)
+            if takes(self.spec, "speed"):
+                scr.addstr(6, dx, f"speed  {self.speed:4.2f}   - / +"[: w - dx - 1])
+            if takes(self.spec, "chunk_chars"):
+                scr.addstr(7, dx, f"chunk  {self.chunk:4d}   [ / ]"[: w - dx - 1])
 
             # The number the chunk slider is tuned against. Measured from the
             # level meter, so it is time to actual sound rather than to bytes
@@ -431,7 +570,9 @@ class App:
                 scr.addstr(8, dx, "listening..."[: w - dx - 1], curses.A_DIM)
 
             if sel == self.current:
-                scr.addstr(10, dx, "this is the default"[: w - dx - 1], curses.A_DIM)
+                which = ("this is the default" if self.engine == self.default_engine
+                         else f"{self.engine}'s configured voice")
+                scr.addstr(10, dx, which[: w - dx - 1], curses.A_DIM)
             if self.audition.error:
                 scr.addstr(11, dx, self.audition.error[: w - dx - 1])
 
@@ -453,11 +594,15 @@ class App:
 
     # -- input -----------------------------------------------------------
     def click(self, y: int, x: int) -> None:
-        if y == 1:
+        if y == 0:
+            for tx, width, i in self.engine_tabs():
+                if tx <= x < tx + width:
+                    self.select_engine(i)
+                    return
+        elif y == 1:
             cx = 1
             for i, lang in enumerate(self.langs):
-                label = "all" if lang == "all" else LANGS.get(lang, lang)
-                cell = len(f" {label} ")
+                cell = len(f" {lang} ")
                 if cx <= x < cx + cell:
                     self.lang_i, self.voice_i, self.top = i, 0, 0
                     return
@@ -466,7 +611,7 @@ class App:
             idx = self.top + (y - 3)
             if idx < len(self.visible()):
                 self.voice_i = idx
-                self.audition.play(self.selected(), self.speed, self.chunk)
+                self.play()
 
     def note_first_sound(self) -> None:
         """Record when audio first became audible after an audition started."""
@@ -506,11 +651,14 @@ class App:
                 self.lang_i = (self.lang_i - 1) % len(self.langs)
                 self.voice_i = self.top = 0
             elif key in (ord("\n"), curses.KEY_ENTER, ord(" ")):
-                self.audition.play(self.selected(), self.speed, self.chunk)
+                self.play()
+            elif key == ord("e"):
+                self.audition.stop()
+                self.select_engine(self.eng_i + 1)
+                self.status = f"engine {self.engine}"
             elif key == ord("l"):
                 # Long text, because chunk size is invisible on one sentence.
-                self.audition.play(self.selected(), self.speed, self.chunk,
-                                   self.long_text)
+                self.play(self.long_text)
                 self.status = f"long sample ({len(self.long_text)} chars)"
             elif key == ord("["):
                 self.chunk = max(CHUNK_MIN, self.chunk - CHUNK_STEP)
@@ -527,8 +675,8 @@ class App:
             elif key == ord("R"):
                 self.status = "reloading voices..."
                 self.draw()
-                self.all_voices = load_voices(refresh=True)
-                self.status = "voices reloaded"
+                self.select_engine(self.eng_i, refresh=True)
+                self.status = f"{self.engine} voices reloaded"
             elif key == curses.KEY_MOUSE:
                 try:
                     _, mx, my, _, bstate = curses.getmouse()
@@ -553,18 +701,20 @@ class App:
         voice = self.selected()
         if not voice:
             return
-        repaired = False
-        for key, value in (("voice", voice), ("speed", self.speed),
-                           ("chunk_chars", self.chunk)):
-            _, fixed = write_engine_setting(key, value)
-            repaired = repaired or fixed
+        settings = {"voice": voice}
+        if takes(self.spec, "speed"):
+            settings["speed"] = self.speed
+        if takes(self.spec, "chunk_chars"):
+            settings["chunk_chars"] = self.chunk
+        repaired = write_engine_settings(self.engine, settings)
+        self.spec.update(settings)
         self.current = voice
-        self.saved = f"{voice} @ {self.speed:.2f}"
+        self.default_engine = self.engine
         self.status = "saved; restarting daemon..."
         self.draw()
         subprocess.run(["systemctl", "--user", "restart", "omarchy-speak"],
                        capture_output=True)
-        self.status = (f"saved {voice} @ {self.speed:.2f}, chunk {self.chunk}"
+        self.status = (f"saved {self.saved} as the default"
                        + ("  (added missing flags to your speak template)"
                           if repaired else ""))
 
@@ -585,10 +735,10 @@ class App:
 
 
 def main() -> int:
-    voices = load_voices()
-    if not voices:
-        print("omarchy-speak-ui: could not list voices. Is omarchy-speak-kokoro "
-              "installed and its model present?")
+    engines = [(n, s) for n, s in pickable_engines(read_config()) if load_voices(n, s)]
+    if not engines:
+        print("omarchy-speak-ui: could not list any engine's voices. Is "
+              "omarchy-speak-kokoro installed and its model present?")
         return 1
 
     def wrapped(stdscr):
@@ -603,7 +753,7 @@ def main() -> int:
                              | curses.BUTTON4_PRESSED | curses.BUTTON5_PRESSED)
         except curses.error:
             pass
-        app = App(stdscr, voices)
+        app = App(stdscr, engines)
         try:
             app.run()
         finally:
