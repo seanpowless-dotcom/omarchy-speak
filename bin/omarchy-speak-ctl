@@ -49,6 +49,7 @@ omarchy-speak-ctl <command> [engine] [path]
   selection [engine]     speak the highlighted text (primary selection)
   clipboard [engine]     speak the clipboard
   say <text> [engine]    speak literal text
+  interject <text>       speak now, then go back to what was being read
   read [file] [engine]   read a .txt or .md file aloud, queued by section
   playpause [engine]     pause, resume, or start on the selection
   toggle [engine]        stop if speaking, else speak the selection
@@ -111,11 +112,14 @@ print("Speak: playing" if d.get("started") else "Speak: queued (%d)" % d["queued
     curl -sS -m 5 "$BASE/queue" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-if not d["items"]:
+held = d.get("held", [])
+if not d["items"] and not held:
     print("queue empty")
 for it in d["items"]:
     mark = "*" if it["current"] else " "
     print("%s %2d  [%s]  %s" % (mark, it["n"], it["engine"], it["text"]))
+for text in held:
+    print("      waiting to resume:  " + text)
 ' || { notify "Speak: daemon not running"; exit 1; }
     ;;
   clear)
@@ -132,6 +136,10 @@ if len(sys.argv) > 2 and sys.argv[2]: body["engine"] = sys.argv[2]
 print(json.dumps(body))
 ' "$2" "${3:-}")
     post /speak "$body" >/dev/null
+    ;;
+  interject)
+    [[ -z "${2:-}" ]] && { usage; exit 1; }
+    post /interject "$(python3 -c 'import json, sys; print(json.dumps({"text": sys.argv[1]}))' "$2")" >/dev/null
     ;;
   save)
     engine="${2:-}"; dest="${3:-}"
