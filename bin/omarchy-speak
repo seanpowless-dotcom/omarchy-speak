@@ -378,10 +378,11 @@ def render(template: list[str], **fields) -> list[str]:
 class Clip:
     """One queued utterance."""
 
-    __slots__ = ("text", "engine", "spec")
+    __slots__ = ("text", "engine", "spec", "aside")
 
-    def __init__(self, text: str, engine: str, spec: dict) -> None:
+    def __init__(self, text: str, engine: str, spec: dict, aside: bool = False) -> None:
         self.text, self.engine, self.spec = text, engine, spec
+        self.aside = aside  # an interjection, not something being read
 
     @property
     def label(self) -> str:
@@ -401,6 +402,11 @@ class Player:
 
     RESTART_WINDOW = 3.0  # seconds into a clip after which "back" restarts it
 
+    # What an interjection sets aside and later puts back. Everything that says
+    # "this clip, at this point"; _gen is left out because it only ever grows.
+    _KEPT = ("_procs", "_tmp", "_queue", "_index", "_pending", "_paused",
+             "_started", "_paused_at", "_paused_for", "_watched")
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._procs: list[subprocess.Popen] = []
@@ -412,6 +418,9 @@ class Player:
         self._started = 0.0
         self._paused_at = 0.0
         self._paused_for = 0.0
+        self._pending: int | None = None  # clip being started, not sounding yet
+        self._watched: tuple | None = None  # (player, budget, tails) of this clip
+        self._held: list[dict] = []    # what interjections suspended, oldest first
 
     # -- state ------------------------------------------------------------
     def _running(self) -> bool:
@@ -449,7 +458,16 @@ class Player:
                 "index": self._index if live else -1,
                 "queued": len(self._queue),
                 "current": clip.label if clip else None,
+                # A reading an interjection has suspended, which comes back.
+                "held": self._held_label(),
             }
+
+    def _held_label(self) -> str | None:
+        for kept in reversed(self._held):
+            i = kept["_index"] if kept["_pending"] is None else kept["_pending"]
+            if 0 <= i < len(kept["_queue"]):
+                return kept["_queue"][i].label
+        return None
 
     def queue(self) -> dict:
         with self._lock:
@@ -460,6 +478,8 @@ class Player:
                      "current": i == self._index}
                     for i, c in enumerate(self._queue)
                 ],
+                "held": [c.label for kept in reversed(self._held)
+                         for c in kept["_queue"][max(0, kept["_index"]):]],
             }
 
     # -- transport --------------------------------------------------------
@@ -498,26 +518,121 @@ class Player:
         """Hard stop: silence playback and forget the queue."""
         with self._lock:
             self._gen += 1
-            was_running = self._teardown()
-            self._queue = []
-            self._index = -1
+            was_running = self._teardown() or bool(self._held)
+            self._drop_held()
+            self._forget()
             return was_running
 
-    def _play(self, i: int) -> bool:
+    def _forget(self) -> None:
+        """Nothing loaded. Caller holds the lock."""
+        self._procs = []
+        self._queue = []
+        self._index = -1
+        self._pending = None
+        self._watched = None
+
+    # -- interjections ----------------------------------------------------
+    def _hold(self) -> None:
+        """Set the current playback aside, exactly as it stands. Caller holds the lock."""
+        kept_paused = self._paused  # paused by the user: it must come back paused
+        if not kept_paused:
+            for proc in self._procs:
+                self._signal(proc, signal.SIGSTOP)
+            self._paused_at = time.time()
+            self._paused = True
+        self._held.append({k: getattr(self, k) for k in self._KEPT}
+                          | {"kept_paused": kept_paused})
+        self._gen += 1  # its watcher stands down; _restore() starts another
+        self._forget()
+        self._tmp = None
+        self._paused = False
+
+    def _restore(self, still: bool = False) -> None:
+        """Put back what the last interjection set aside, and let it carry on.
+
+        `still` leaves it paused, for when the sink has just proved broken.
+        """
         with self._lock:
-            if not 0 <= i < len(self._queue):
-                return False
-            clip = self._queue[i]
+            if not self._held:
+                return
+            kept = self._held.pop()
+            for k in self._KEPT:
+                setattr(self, k, kept[k])
             self._gen += 1
             gen = self._gen
+            pending, watched = self._pending, self._watched
+            if pending is not None:
+                clip = self._queue[pending]
+                gen = self._claim(pending)
+            elif not kept["kept_paused"] and not still:
+                self.resume()
+        if pending is not None:
+            # It had not begun to sound, so it begins now.
+            self._start(gen, clip)
+        elif watched is not None:
+            threading.Thread(target=self._watch, args=(gen, *watched), daemon=True).start()
+
+    def _drop_held(self) -> None:
+        """Kill everything set aside. Caller holds the lock, with nothing playing."""
+        while self._held:
+            kept = self._held.pop()
+            for k in self._KEPT:
+                setattr(self, k, kept[k])
             self._teardown()
 
+    def interject(self, clip: Clip, urgent: bool = False) -> dict:
+        """Say this now, then go back to whatever was being read, mid-word.
+
+        Interjections do not cut each other off: one that arrives while another
+        is sounding waits behind it. An urgent one does not wait.
+        """
+        clip.aside = True
+        with self._lock:
+            at = self._index if self._pending is None else self._pending
+            live = self._running() or self._pending is not None
+            current = self._queue[at] if 0 <= at < len(self._queue) else None
+            if live and current and current.aside and not self._paused and not urgent:
+                # Behind the interjections already waiting, ahead of any reading.
+                place = at + 1
+                while place < len(self._queue) and self._queue[place].aside:
+                    place += 1
+                self._queue.insert(place, clip)
+                return {"waiting": True, "held": bool(self._held)}
+            if current:
+                self._hold()
+            else:
+                self._teardown()
+                self._forget()
+            self._queue = [clip]
+            held = bool(self._held)
+            gen = self._claim(0)
+        self._start(gen, clip)
+        return {"waiting": False, "held": held}
+
+    # -- starting a clip --------------------------------------------------
+    def _claim(self, i: int) -> int:
+        """Make clip i the one being started. Caller holds the lock."""
+        self._gen += 1
+        self._teardown()
+        self._pending = i
+        return self._gen
+
+    def _start(self, gen: int, clip: Clip) -> bool:
         # A file-mode engine synthesises here, which can take seconds — so it
         # runs outside the lock, keeping /status answerable throughout.
         spec = clip.spec
         spawn = (self._spawn_stream if spec.get("mode", "stream") == "stream"
                  else self._spawn_file)
-        procs, tails = spawn(clip.text, spec)
+        try:
+            procs, tails = spawn(clip.text, spec)
+        except Exception:
+            with self._lock:
+                ours = gen == self._gen
+                if ours:
+                    self._forget()
+            if ours:
+                self._restore()  # a failed interjection must not cost the reading
+            raise
 
         with self._lock:
             if gen != self._gen:  # superseded while we were synthesising
@@ -526,15 +641,14 @@ class Player:
                         proc.terminate()
                 return False
             self._procs = procs
-            self._index = i
+            self._index = self._pending
+            self._pending = None
             self._paused = False
             self._started = time.time()
             self._paused_for = 0.0
-        threading.Thread(
-            target=self._watch,
-            args=(gen, procs[-1], stall_budget(clip.text, spec), tails),
-            daemon=True,
-        ).start()
+            self._watched = (procs[-1], stall_budget(clip.text, spec), tails)
+            watched = self._watched
+        threading.Thread(target=self._watch, args=(gen, *watched), daemon=True).start()
         return True
 
     def _watch(self, gen: int, play: subprocess.Popen, budget: float,
@@ -582,12 +696,13 @@ class Player:
                 detail = describe_tails(tails)
                 log(f"{clip.engine} unavailable, replaying on {fb[0]}"
                     + (f": {detail}" if detail else ""))
-                self._queue[self._index] = Clip(clip.text, fb[0], fb[1])
-                replay = self._index
+                self._queue[self._index] = Clip(clip.text, fb[0], fb[1], clip.aside)
+                clip = self._queue[self._index]
+                again = self._claim(self._index)
             else:
-                replay = None
-        if replay is not None:
-            self._play(replay)
+                again = None
+        if again is not None:
+            self._start(again, clip)
             return
         with self._lock:
             if gen != self._gen:
@@ -599,15 +714,19 @@ class Player:
                     + (f": {detail}" if detail else " with no stderr"))
             nxt = self._index + 1
             if nxt >= len(self._queue):
-                self._procs = []
-                self._index = -1
                 # Drop the played clip. next() and prev() are both gated on
                 # _index, which is -1 from here, so a retained clip is
                 # unreachable — it only inflated "queued" in /status and left
                 # /queue listing something that had already finished.
-                self._queue = []
-                return
-        self._play(nxt)
+                self._forget()
+                clip = None
+            else:
+                clip = self._queue[nxt]
+                gen = self._claim(nxt)
+        if clip is None:
+            self._restore()
+            return
+        self._start(gen, clip)
 
     def _stalled(self, gen: int, elapsed: float, budget: float,
                  tails: list[ErrorTail]) -> None:
@@ -622,8 +741,10 @@ class Player:
                 return
             self._gen += 1
             self._teardown()
-            self._queue = []
-            self._index = -1
+            self._forget()
+        # What was set aside is kept, but paused: playing it into the same sink
+        # would lose it, and play/pause brings it back.
+        self._restore(still=True)
         detail = describe_tails(tails)
         log(f"playback stalled after {elapsed:.0f}s (budget {budget:.0f}s) and was "
             f"killed. The audio sink is accepting audio without draining it — a "
@@ -634,20 +755,29 @@ class Player:
     def speak(self, text: str, engine: str, spec: dict) -> None:
         """Replace the queue with this one clip and play it."""
         with self._lock:
-            self._gen += 1
             self._teardown()
-            self._queue = [Clip(text, engine, spec)]
-            self._index = -1
-        self._play(0)
+            self._drop_held()
+            self._forget()
+            clip = Clip(text, engine, spec)
+            self._queue = [clip]
+            gen = self._claim(0)
+        self._start(gen, clip)
 
     def enqueue(self, clip: Clip) -> dict:
         """Append to the queue, starting playback if nothing is sounding."""
         with self._lock:
+            if self._held:
+                # An interjection is talking. This belongs to the reading.
+                queue = self._held[0]["_queue"]
+                queue.append(clip)
+                return {"position": len(queue) - 1, "queued": len(queue), "started": False}
             self._queue.append(clip)
             position = len(self._queue) - 1
-            idle = not self._running()
+            idle = not self._running() and self._pending is None
+            if idle:
+                gen = self._claim(position)
         if idle:
-            self._play(position)
+            self._start(gen, clip)
         return {"position": position, "queued": position + 1, "started": idle}
 
     def clear(self) -> int:
@@ -657,14 +787,30 @@ class Player:
             dropped = len(self._queue) - (1 if clip else 0)
             self._queue = [clip] if clip else []
             self._index = 0 if clip else -1
+            for kept in self._held:
+                rest = max(0, kept["_index"] if kept["_pending"] is None else kept["_pending"]) + 1
+                dropped += len(kept["_queue"]) - rest
+                del kept["_queue"][rest:]
             return max(0, dropped)
 
     def next(self) -> bool:
         with self._lock:
-            nxt = self._index + 1
+            nxt = (self._index if self._pending is None else self._pending) + 1
             if not 0 <= nxt < len(self._queue):
-                return False
-        return self._play(nxt)
+                if not self._held:
+                    return False
+                # Skipping the last interjection goes back to the reading.
+                self._gen += 1
+                self._teardown()
+                self._forget()
+                clip = None
+            else:
+                clip = self._queue[nxt]
+                gen = self._claim(nxt)
+        if clip is None:
+            self._restore()
+            return True
+        return self._start(gen, clip)
 
     def prev(self) -> bool:
         """Back one clip — or restart this one, if we are well into it."""
@@ -674,7 +820,9 @@ class Player:
             target = self._index
             if self._elapsed() < self.RESTART_WINDOW:
                 target = max(0, self._index - 1)
-        return self._play(target)
+            clip = self._queue[target]
+            gen = self._claim(target)
+        return self._start(gen, clip)
 
     def pause(self) -> bool:
         with self._lock:
@@ -890,6 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
             "/speak": self._speak,
             "/speak/selection": lambda b: self._speak(b, source="primary"),
             "/speak/clipboard": lambda b: self._speak(b, source="clipboard"),
+            "/interject": self._interject,
             "/queue": self._enqueue,
             "/queue/selection": lambda b: self._enqueue(b, source="primary"),
             "/queue/clipboard": lambda b: self._enqueue(b, source="clipboard"),
@@ -1022,6 +1171,14 @@ class Handler(BaseHTTPRequestHandler):
         self.server.player.speak(text, engine, spec)
         self._send(200, {"ok": True, "engine": engine, "chars": len(text),
                          "source": used})
+
+    def _interject(self, body: dict) -> None:
+        """For notifications and assistants: speak without costing the user their place."""
+        text, engine, spec, used = self._resolve(body, None)
+        result = self.server.player.interject(Clip(text, engine, spec),
+                                              urgent=body.get("urgent") is True)
+        self._send(200, {"ok": True, "engine": engine, "chars": len(text),
+                         "source": used, **result})
 
     def _save(self, body: dict) -> None:
         cfg = self.server.config

@@ -350,6 +350,22 @@ every music player makes, and for the same reason: the common use of "back" is
 
 `SUPER+SHIFT+ESC` is the hard stop, and empties the queue with it.
 
+### Interjections
+
+An assistant's reply or a notification should not cost you your place in a long
+read. Send those to `/interject` instead of `/speak`: the reading is suspended
+mid-word, the interjection is spoken, and the reading carries on from where it
+stopped, with its queue intact.
+
+- Interjections do not cut each other off. One that arrives while another is
+  sounding waits behind it. `"urgent": true` does not wait: it goes first, and
+  whatever it interrupted comes back afterwards.
+- A reading you had paused stays paused afterwards.
+- `SUPER+]` skips an interjection and goes back to the reading. `SUPER+R` pauses
+  the interjection. `SUPER+SHIFT+ESC` stops everything, the reading included.
+- Speaking a new selection still replaces everything.
+- `/status` names the suspended reading in `held`.
+
 ## Audio files
 
 Speaking writes **nothing to disk**. Both engines run in `stream` mode, so audio
@@ -631,6 +647,7 @@ just `curl` in a trenchcoat.
 | `POST` | `/speak` | `{"text":…, "engine":…, "voice":…, "profile":…, "speed":…}` | Speak literal text, replacing the queue |
 | `POST` | `/speak/selection` | `{"engine":…}` | Speak the primary selection, or the clipboard if there is none |
 | `POST` | `/speak/clipboard` | `{"engine":…}` | Speak the clipboard |
+| `POST` | `/interject` | `{"text":…, "engine":…, "voice":…, "profile":…, "speed":…, "urgent":…}` | Speak now, then resume what was being read |
 | `POST` | `/queue` | `{"text":…, "engine":…, "voice":…, "profile":…, "speed":…}` | Append text to the queue |
 | `POST` | `/queue/selection` | `{"engine":…}` | Append the primary selection, or the clipboard if there is none |
 | `POST` | `/queue/clipboard` | `{"engine":…}` | Append the clipboard |
